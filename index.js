@@ -4,193 +4,220 @@ import { WebClient } from "@slack/web-api";
 import Redis from "ioredis";
 
 const app = express();
-app.use(express.json({ limit: "20mb" }));
+app.use(express.json());
 
-/* ================== ENV ================== */
-const {
-  PORT = 3000,
-  SLACK_BOT_TOKEN,
-  WHATSAPP_TOKEN,
-  WHATSAPP_PHONE_NUMBER_ID,
-  REDIS_URL
-} = process.env;
+/* =========================
+   ENV VALIDATION (STARTUP)
+========================= */
+console.log("🔧 Booting service with env check…");
 
-/* ================== CLIENTS ================== */
-const slack = new WebClient(SLACK_BOT_TOKEN);
-const redis = new Redis(REDIS_URL, {
-  maxRetriesPerRequest: null,
-  enableReadyCheck: false
-});
+const REQUIRED_ENVS = [
+  "META_VERIFY_TOKEN",
+  "META_ACCESS_TOKEN",
+  "WHATSAPP_PHONE_ID",
+  "SLACK_BOT_TOKEN",
+  "SLACK_SIGNING_SECRET",
+  "REDIS_URL"
+];
 
-/* ================== CONSTANTS ================== */
-const META_VERIFY_TOKEN = "12345";
-
-const ISSUE_TYPES = {
-  "1": { label: "Maintenance", group: "maintenance.team", emoji: "🛠️" },
-  "2": { label: "Housekeeping", group: "housekeeping.team", emoji: "🧹" },
-  "3": { label: "Kitchen / Food", group: "kitchen.team", emoji: "🍽️" }
-};
-
-const ISSUE_PROMPT = `Welcome! Please choose an issue type:
-1️⃣ Maintenance
-2️⃣ Housekeeping
-3️⃣ Kitchen / Food`;
-
-/* ================== HELPERS ================== */
-const normalizePhone = p => p.replace(/\D/g, "");
-
-async function sendWhatsApp(to, body) {
-  await axios.post(
-    `https://graph.facebook.com/v22.0/${WHATSAPP_PHONE_NUMBER_ID}/messages`,
-    {
-      messaging_product: "whatsapp",
-      to,
-      type: "text",
-      text: { body }
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${WHATSAPP_TOKEN}`,
-        "Content-Type": "application/json"
-      }
-    }
-  );
+for (const env of REQUIRED_ENVS) {
+  if (!process.env[env]) {
+    console.error(`❌ Missing ENV: ${env}`);
+    process.exit(1);
+  }
 }
 
-/* ======================================================
-   META WHATSAPP WEBHOOK VERIFICATION (GET)
-====================================================== */
+console.log("✅ All required env vars present");
+
+/* =========================
+   CLIENTS
+========================= */
+const slack = new WebClient(process.env.SLACK_BOT_TOKEN);
+const redis = new Redis(process.env.REDIS_URL);
+
+redis.on("connect", () => console.log("🔗 Redis connected"));
+redis.on("error", err => console.error("❌ Redis error:", err));
+
+/* =========================
+   HEALTH
+========================= */
+app.get("/health", (_, res) => {
+  res.status(200).send("OK");
+});
+
+/* =========================
+   META WEBHOOK VERIFY
+========================= */
 app.get("/webhook/whatsapp", (req, res) => {
+  console.log("🔎 Meta verification hit", req.query);
+
   const mode = req.query["hub.mode"];
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  if (mode === "subscribe" && token === META_VERIFY_TOKEN) {
-    console.log("✅ Meta webhook verified successfully");
+  if (mode === "subscribe" && token === process.env.META_VERIFY_TOKEN) {
+    console.log("✅ Meta webhook verified");
     return res.status(200).send(challenge);
   }
 
-  console.log("❌ Meta webhook verification failed");
+  console.warn("❌ Meta verification failed");
   return res.sendStatus(403);
 });
 
-/* ======================================================
-   WHATSAPP MESSAGE HANDLER (POST)
-====================================================== */
+/* =========================
+   WHATSAPP INBOUND
+========================= */
 app.post("/webhook/whatsapp", async (req, res) => {
+  console.log("📥 WhatsApp webhook received");
   try {
-    const value = req.body.entry?.[0]?.changes?.[0]?.value;
-    const msg = value?.messages?.[0];
-    if (!msg) return res.sendStatus(200);
+    const entry = req.body?.entry?.[0];
+    const change = entry?.changes?.[0];
+    const value = change?.value;
 
-    const from = normalizePhone(msg.from);
+    console.log("🧾 Raw value:", JSON.stringify(value, null, 2));
+
+    if (!value?.messages) {
+      console.log("ℹ️ No messages array — ignoring");
+      return res.sendStatus(200);
+    }
+
+    const msg = value.messages[0];
+
+    if (msg.type !== "text") {
+      console.log(`ℹ️ Non-text message (${msg.type}) ignored`);
+      return res.sendStatus(200);
+    }
+
+    const from = msg.from;
     const text = msg.text?.body?.trim();
-    const name = value.contacts?.[0]?.profile?.name || "guest";
 
-    let channelId = await redis.get(`guest:${from}:channel`);
+    const contact = value.contacts?.[0];
+    const name = contact?.profile?.name || "guest";
 
-    /* ---- First message → create channel ---- */
-    if (!channelId) {
-      const channelName = `guest-${name.toLowerCase().replace(/\s+/g, "-")}-${from.slice(-4)}`;
+    console.log("📩 Parsed message", { from, name, text });
 
-      const channel = await slack.conversations.create({ name: channelName });
-      channelId = channel.channel.id;
+    /* =========================
+       REDIS CHECK
+    ========================= */
+    let channelId = await redis.get(`guest:${from}`);
 
-      await redis.set(`guest:${from}:channel`, channelId);
-      await redis.set(`guest:${from}:state`, "AWAITING_ISSUE");
+    if (channelId) {
+      console.log(`🔁 Existing channel found: ${channelId}`);
+    } else {
+      console.log("🆕 Creating new Slack channel");
+
+      const channelName =
+        `guest-${name.replace(/\s+/g, "-").toLowerCase()}-${from.slice(-4)}`;
+
+      const createRes = await slack.conversations.create({
+        name: channelName
+      });
+
+      channelId = createRes.channel.id;
+
+      console.log(`✅ Slack channel created: ${channelId}`);
+
+      await redis.set(`guest:${from}`, channelId);
 
       await slack.chat.postMessage({
         channel: channelId,
-        text: `👋 New Guest Conversation\n🧑 Name: ${name}\n📱 Phone: ${from}`
+        text:
+          `👋 *New Guest Conversation*\n` +
+          `• Name: ${name}\n` +
+          `• Phone: ${from}`
       });
-
-      await sendWhatsApp(from, ISSUE_PROMPT);
-      return res.sendStatus(200);
     }
 
-    /* ---- Issue selection ---- */
-    const state = await redis.get(`guest:${from}:state`);
-
-    if (state === "AWAITING_ISSUE" && ISSUE_TYPES[text]) {
-      const issue = ISSUE_TYPES[text];
-      await redis.del(`guest:${from}:state`);
-
-      const groups = await slack.usergroups.list();
-      const group = groups.usergroups.find(g => g.handle === issue.group);
-
-      if (group) {
-        const users = await slack.usergroups.users.list({ usergroup: group.id });
-        if (users.users.length) {
-          await slack.conversations.invite({
-            channel: channelId,
-            users: users.users.join(",")
-          });
-        }
-      }
-
-      await slack.chat.postMessage({
-        channel: channelId,
-        text: `${issue.emoji} ISSUE SELECTED: ${issue.label}`
-      });
-
-      await sendWhatsApp(from, `${issue.label} team has been notified.`);
-      return res.sendStatus(200);
-    }
-
-    /* ---- Normal guest message ---- */
+    /* =========================
+       POST MESSAGE TO SLACK
+    ========================= */
     await slack.chat.postMessage({
       channel: channelId,
-      text: `📩 Guest: ${text}`
+      text: `📩 *Guest:* ${text}`
     });
 
-    res.sendStatus(200);
+    console.log("➡️ Message forwarded to Slack");
+
+    return res.sendStatus(200);
   } catch (err) {
-    console.error("❌ WhatsApp webhook error:", err.message);
-    res.sendStatus(500);
+    console.error("❌ WhatsApp handler failure", err?.response?.data || err);
+    return res.sendStatus(200); // NEVER return 500 to Meta
   }
 });
 
-/* ======================================================
-   SLACK WEBHOOK (URL VERIFICATION + EVENTS)
-====================================================== */
+/* =========================
+   SLACK EVENTS
+========================= */
 app.post("/webhook/slack", async (req, res) => {
-  try {
-    /* ---- Slack URL verification ---- */
-    if (req.body.type === "url_verification") {
-      console.log("✅ Slack URL verification successful");
-      return res.status(200).json({ challenge: req.body.challenge });
-    }
+  console.log("📥 Slack webhook received");
 
-    const { event_id, event } = req.body;
-    if (!event || event.bot_id || !event.text) return res.sendStatus(200);
-
-    /* ---- Dedup Slack events ---- */
-    const seen = await redis.get(`slack:event:${event_id}`);
-    if (seen) return res.sendStatus(200);
-    await redis.setex(`slack:event:${event_id}`, 60, "1");
-
-    /* ---- Find guest by channel ---- */
-    const keys = await redis.keys("guest:*:channel");
-    let guestPhone = null;
-
-    for (const key of keys) {
-      if ((await redis.get(key)) === event.channel) {
-        guestPhone = key.split(":")[1];
-        break;
-      }
-    }
-
-    if (!guestPhone) return res.sendStatus(200);
-
-    await sendWhatsApp(guestPhone, event.text);
-    res.sendStatus(200);
-  } catch (err) {
-    console.error("❌ Slack webhook error:", err.message);
-    res.sendStatus(500);
+  if (req.body?.type === "url_verification") {
+    console.log("✅ Slack URL verification");
+    return res.status(200).send(req.body.challenge);
   }
+
+  const event = req.body?.event;
+  if (!event) {
+    console.log("ℹ️ No event payload");
+    return res.sendStatus(200);
+  }
+
+  console.log("🧾 Slack event:", event);
+
+  if (event.type !== "message" || event.bot_id) {
+    console.log("ℹ️ Ignoring non-user message");
+    return res.sendStatus(200);
+  }
+
+  const channelId = event.channel;
+  const text = event.text;
+
+  const keys = await redis.keys("guest:*");
+  let phone = null;
+
+  for (const key of keys) {
+    const val = await redis.get(key);
+    if (val === channelId) {
+      phone = key.replace("guest:", "");
+      break;
+    }
+  }
+
+  if (!phone) {
+    console.warn("⚠️ No phone mapping for channel", channelId);
+    return res.sendStatus(200);
+  }
+
+  console.log(`➡️ Slack → WhatsApp (${phone})`);
+
+  try {
+    await axios.post(
+      `https://graph.facebook.com/v22.0/${process.env.WHATSAPP_PHONE_ID}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to: phone,
+        text: { body: text }
+      },
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.META_ACCESS_TOKEN}`,
+          "Content-Type": "application/json"
+        }
+      }
+    );
+
+    console.log("📤 Message sent to WhatsApp");
+  } catch (err) {
+    console.error("❌ WhatsApp send failed", err.response?.data || err);
+  }
+
+  return res.sendStatus(200);
 });
 
-/* ================== START SERVER ================== */
-app.listen(PORT, () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-});
+/* =========================
+   START
+========================= */
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () =>
+  console.log(`🚀 Server running on port ${PORT}`)
+);
