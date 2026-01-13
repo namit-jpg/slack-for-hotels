@@ -2,7 +2,7 @@ import express from "express";
 import axios from "axios";
 import { WebClient } from "@slack/web-api";
 import Redis from "ioredis";
-import FormData from "form-data";
+import crypto from "crypto";
 
 /* ============================
    INIT
@@ -14,26 +14,26 @@ app.use(express.urlencoded({ extended: true }));
 const slack = new WebClient(process.env.SLACK_BOT_TOKEN);
 const redis = new Redis(process.env.REDIS_URL);
 
-redis.on("connect", () => console.log("🔗 Redis connected"));
-redis.on("error", err => console.error("❌ Redis error", err));
+const mediaStore = new Map(); // in-memory media cache
 
 const PORT = process.env.PORT || 3000;
+const BASE_URL = process.env.BASE_URL; // REQUIRED
+
+redis.on("connect", () => console.log("🔗 Redis connected"));
 
 /* ============================
    HELPERS
 ============================ */
-function sanitizeChannelName(name, phone) {
-  const base = name
-    ? name.toLowerCase().replace(/[^a-z0-9]/g, "-")
-    : "guest";
-  return `guest-${base}-${phone.slice(-4)}`;
-}
-
 function twilioAck(res) {
   return res
     .status(200)
     .set("Content-Type", "text/xml")
     .send("<Response></Response>");
+}
+
+function sanitizeChannelName(name, phone) {
+  const base = name.toLowerCase().replace(/[^a-z0-9]/g, "-");
+  return `guest-${base}-${phone.slice(-4)}`;
 }
 
 async function sendWhatsAppText(to, text) {
@@ -54,13 +54,24 @@ async function sendWhatsAppText(to, text) {
 }
 
 /* ============================
+   MEDIA HOSTING ENDPOINT
+============================ */
+app.get("/media/:id", (req, res) => {
+  const item = mediaStore.get(req.params.id);
+  if (!item) return res.sendStatus(404);
+
+  res.set("Content-Type", item.contentType);
+  res.send(item.buffer);
+
+  // cleanup after one fetch
+  mediaStore.delete(req.params.id);
+});
+
+/* ============================
    WHATSAPP → SLACK
 ============================ */
 app.post("/webhook/whatsapp", async (req, res) => {
   try {
-    console.log("📥 WhatsApp webhook received");
-    console.log("🧾 Payload:", JSON.stringify(req.body, null, 2));
-
     const from = req.body.From;
     if (!from) return twilioAck(res);
 
@@ -72,10 +83,10 @@ app.post("/webhook/whatsapp", async (req, res) => {
     let channelId = await redis.get(`phone:${phone}`);
     let msgCount = Number((await redis.get(`msgcount:${phone}`)) || 0);
 
-    /* ===== CREATE CHANNEL IF NEW ===== */
     if (!channelId) {
-      const channelName = sanitizeChannelName(name, phone);
-      const channel = await slack.conversations.create({ name: channelName });
+      const channel = await slack.conversations.create({
+        name: sanitizeChannelName(name, phone)
+      });
       channelId = channel.channel.id;
 
       await slack.conversations.invite({
@@ -83,24 +94,15 @@ app.post("/webhook/whatsapp", async (req, res) => {
         users: process.env.SLACK_DEFAULT_AGENT_USER_ID
       });
 
-      await slack.chat.postMessage({
-        channel: channelId,
-        text: `👋 *New Guest Conversation*\n• Name: ${name}\n• Phone: ${phone}`
-      });
-
       await redis.set(`phone:${phone}`, channelId);
       await redis.set(`channel:${channelId}`, phone);
     }
 
-    /* ===== MESSAGE COUNT ===== */
-    msgCount += 1;
+    msgCount++;
     await redis.set(`msgcount:${phone}`, msgCount);
 
     if (msgCount === 1) {
-      await sendWhatsAppText(
-        phone,
-        "Hey Guest, how can we help you? ☺️"
-      );
+      await sendWhatsAppText(phone, "Hey Guest, how can we help you? ☺️");
     }
 
     if (msgCount === 2) {
@@ -110,7 +112,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
       );
     }
 
-    /* ===== TEXT ===== */
     if (body) {
       await slack.chat.postMessage({
         channel: channelId,
@@ -118,13 +119,12 @@ app.post("/webhook/whatsapp", async (req, res) => {
       });
     }
 
-    /* ===== MEDIA (WhatsApp → Slack) ===== */
     if (mediaCount > 0) {
       for (let i = 0; i < mediaCount; i++) {
         const mediaUrl = req.body[`MediaUrl${i}`];
-        const contentType = req.body[`MediaContentType${i}`];
+        const type = req.body[`MediaContentType${i}`];
 
-        const media = await axios.get(mediaUrl, {
+        const file = await axios.get(mediaUrl, {
           responseType: "arraybuffer",
           auth: {
             username: process.env.TWILIO_ACCOUNT_SID,
@@ -132,13 +132,10 @@ app.post("/webhook/whatsapp", async (req, res) => {
           }
         });
 
-        const extension = contentType.split("/")[1] || "dat";
-
         await slack.files.uploadV2({
           channel_id: channelId,
-          filename: `whatsapp-media-${Date.now()}.${extension}`,
-          file: Buffer.from(media.data),
-          initial_comment: "📎 File from Guest"
+          filename: `whatsapp-file.${type.split("/")[1]}`,
+          file: Buffer.from(file.data)
         });
       }
     }
@@ -151,7 +148,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
 });
 
 /* ============================
-   SLACK → WHATSAPP
+   SLACK → WHATSAPP (FIXED)
 ============================ */
 app.post("/webhook/slack", async (req, res) => {
   try {
@@ -165,36 +162,37 @@ app.post("/webhook/slack", async (req, res) => {
     const phone = await redis.get(`channel:${event.channel}`);
     if (!phone) return res.status(200).end();
 
-    /* ===== TEXT ===== */
     if (event.text) {
       await sendWhatsAppText(phone, event.text);
     }
 
-    /* ===== FILES (Slack → WhatsApp) ===== */
     if (event.files) {
       for (const file of event.files) {
         console.log(`📎 Slack → WhatsApp file: ${file.name}`);
 
-        const fileDownload = await axios.get(file.url_private_download, {
+        const download = await axios.get(file.url_private_download, {
           responseType: "arraybuffer",
           headers: {
             Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`
           }
         });
 
-        const form = new FormData();
-        form.append("From", process.env.TWILIO_WHATSAPP_NUMBER);
-        form.append("To", `whatsapp:${phone}`);
-        form.append("Media", Buffer.from(fileDownload.data), {
-          filename: file.name,
+        const id = crypto.randomUUID();
+        mediaStore.set(id, {
+          buffer: Buffer.from(download.data),
           contentType: file.mimetype
         });
 
+        const mediaUrl = `${BASE_URL}/media/${id}`;
+
         await axios.post(
           `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`,
-          form,
+          new URLSearchParams({
+            From: process.env.TWILIO_WHATSAPP_NUMBER,
+            To: `whatsapp:${phone}`,
+            MediaUrl: mediaUrl
+          }),
           {
-            headers: form.getHeaders(),
             auth: {
               username: process.env.TWILIO_ACCOUNT_SID,
               password: process.env.TWILIO_AUTH_TOKEN
