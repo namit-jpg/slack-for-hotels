@@ -78,7 +78,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
     console.log("🧾 Payload:", JSON.stringify(req.body, null, 2));
 
     const from = req.body.From; // whatsapp:+91xxxx
-    if (!from) return res.sendStatus(200);
+    if (!from) return res.status(200).end();
 
     const phone = from.replace("whatsapp:", "");
     const name = req.body.ProfileName || "Guest";
@@ -221,3 +221,4 @@ app.get("/health", (_, res) => res.send("OK"));
 app.listen(PORT, () =>
   console.log(`🚀 Server running on port ${PORT}`)
 );
+
