@@ -115,7 +115,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
     if (body) {
       await slack.chat.postMessage({
         channel: channelId,
-        text: `📩 *Guest:* ${body}`
+        text: `📩 *Sales Rep:* ${body}`
       });
     }
 
