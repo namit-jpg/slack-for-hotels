@@ -15,6 +15,12 @@ const slack = new WebClient(process.env.SLACK_BOT_TOKEN);
 const redis = new Redis(process.env.REDIS_URL);
 
 const mediaStore = new Map(); // in-memory media cache
+const MEDIA_TTL_SECONDS = Number(process.env.MEDIA_TTL_SECONDS || 1200); // 20 minutes
+const MEDIA_SWEEP_INTERVAL_MS = Number(
+  process.env.MEDIA_SWEEP_INTERVAL_MS || 60_000
+);
+const MEDIA_URL_SIGNING_SECRET =
+  process.env.MEDIA_URL_SIGNING_SECRET || process.env.SLACK_BOT_TOKEN;
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL; // REQUIRED
@@ -53,6 +59,67 @@ async function sendWhatsAppText(to, text) {
   );
 }
 
+function signMediaToken(id, expiresAt) {
+  const payload = `${id}:${expiresAt}`;
+  return crypto
+    .createHmac("sha256", MEDIA_URL_SIGNING_SECRET)
+    .update(payload)
+    .digest("hex");
+}
+
+function buildSignedMediaUrl(id) {
+  const expiresAt = Date.now() + MEDIA_TTL_SECONDS * 1000;
+  const sig = signMediaToken(id, expiresAt);
+  return `${BASE_URL}/media/${id}?exp=${expiresAt}&sig=${sig}`;
+}
+
+function isDownloadableSlackFile(file) {
+  if (!file) {
+    return { ok: false, reason: "missing_file_object" };
+  }
+
+  if (!file.url_private_download) {
+    return { ok: false, reason: "missing_url_private_download" };
+  }
+
+  if (file.mode && ["external", "post"].includes(file.mode)) {
+    return { ok: false, reason: `unsupported_mode:${file.mode}` };
+  }
+
+  return { ok: true };
+}
+
+async function resolveSlackEventFiles(event) {
+  if (Array.isArray(event.files) && event.files.length > 0) {
+    return event.files;
+  }
+
+  if (event.type === "file_shared" && event.file_id) {
+    const info = await slack.files.info({ file: event.file_id });
+    return info.file ? [info.file] : [];
+  }
+
+  return [];
+}
+
+function logStructured(kind, payload) {
+  console.log(JSON.stringify({ kind, ...payload }));
+}
+
+setInterval(() => {
+  const now = Date.now();
+  let deleted = 0;
+  for (const [id, item] of mediaStore.entries()) {
+    if (item.expiresAt <= now) {
+      mediaStore.delete(id);
+      deleted++;
+    }
+  }
+  if (deleted > 0) {
+    logStructured("media_store_sweep", { deleted });
+  }
+}, MEDIA_SWEEP_INTERVAL_MS).unref();
+
 /* ============================
    MEDIA HOSTING ENDPOINT
 ============================ */
@@ -60,11 +127,16 @@ app.get("/media/:id", (req, res) => {
   const item = mediaStore.get(req.params.id);
   if (!item) return res.sendStatus(404);
 
+  const exp = Number(req.query.exp);
+  const sig = req.query.sig;
+  const isValidExp = Number.isFinite(exp) && exp > Date.now();
+  const expectedSig = signMediaToken(req.params.id, exp);
+  if (!isValidExp || !sig || sig !== expectedSig) {
+    return res.sendStatus(403);
+  }
+
   res.set("Content-Type", item.contentType);
   res.send(item.buffer);
-
-  // cleanup after one fetch
-  mediaStore.delete(req.params.id);
 });
 
 /* ============================
@@ -146,55 +218,85 @@ app.post("/webhook/slack", async (req, res) => {
 
     // Forward both human and bot/app-originated messages by design.
     // Use Slack's event_id to prevent duplicate deliveries / echo loops.
-    const eventId = req.body.event_id;
+    const eventId = req.body.event_id || null;
     if (eventId) {
       const dedupeKey = `slack:event:${eventId}`;
       const firstSeen = await redis.set(dedupeKey, "1", "EX", 30, "NX");
       if (!firstSeen) return res.status(200).end();
     }
 
-    const phone = await redis.get(`channel:${event.channel}`);
+    const files = await resolveSlackEventFiles(event);
+    const channelId =
+      event.channel ||
+      event.channel_id ||
+      files[0]?.channels?.[0] ||
+      files[0]?.ims?.[0] ||
+      files[0]?.groups?.[0] ||
+      null;
+    const phone = await redis.get(`channel:${channelId}`);
     if (!phone) return res.status(200).end();
 
     if (event.text) {
       await sendWhatsAppText(phone, event.text);
     }
 
-    // Handle bot/file payload variants where text may be empty but files exist.
-    if (Array.isArray(event.files) && event.files.length > 0) {
-      for (const file of event.files) {
-        console.log(`📎 Slack → WhatsApp file: ${file.name}`);
-
-        const download = await axios.get(file.url_private_download, {
-          responseType: "arraybuffer",
-          headers: {
-            Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`
-          }
+    // Handle common file event shapes:
+    // 1) message.file_share with event.files
+    // 2) file_shared with file_id only (resolve via files.info)
+    for (const file of files) {
+      const fileId = file.id || event.file_id || null;
+      const validation = isDownloadableSlackFile(file);
+      if (!validation.ok) {
+        logStructured("slack_file_skipped", {
+          event_id: eventId,
+          channel_id: channelId,
+          file_id: fileId,
+          file_name: file.name || null,
+          reason: validation.reason
         });
-
-        const id = crypto.randomUUID();
-        mediaStore.set(id, {
-          buffer: Buffer.from(download.data),
-          contentType: file.mimetype
-        });
-
-        const mediaUrl = `${BASE_URL}/media/${id}`;
-
-        await axios.post(
-          `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`,
-          new URLSearchParams({
-            From: process.env.TWILIO_WHATSAPP_NUMBER,
-            To: `whatsapp:${phone}`,
-            MediaUrl: mediaUrl
-          }),
-          {
-            auth: {
-              username: process.env.TWILIO_ACCOUNT_SID,
-              password: process.env.TWILIO_AUTH_TOKEN
-            }
-          }
-        );
+        continue;
       }
+
+      const download = await axios.get(file.url_private_download, {
+        responseType: "arraybuffer",
+        headers: {
+          Authorization: `Bearer ${process.env.SLACK_BOT_TOKEN}`
+        }
+      });
+
+      const id = crypto.randomUUID();
+      const contentType =
+        download.headers["content-type"] || file.mimetype || "application/octet-stream";
+      mediaStore.set(id, {
+        buffer: Buffer.from(download.data),
+        contentType,
+        expiresAt: Date.now() + MEDIA_TTL_SECONDS * 1000
+      });
+
+      const mediaUrl = buildSignedMediaUrl(id);
+
+      const twilioResp = await axios.post(
+        `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`,
+        new URLSearchParams({
+          From: process.env.TWILIO_WHATSAPP_NUMBER,
+          To: `whatsapp:${phone}`,
+          MediaUrl: mediaUrl
+        }),
+        {
+          auth: {
+            username: process.env.TWILIO_ACCOUNT_SID,
+            password: process.env.TWILIO_AUTH_TOKEN
+          }
+        }
+      );
+
+      logStructured("slack_file_forwarded", {
+        event_id: eventId,
+        channel_id: channelId,
+        file_id: fileId,
+        file_name: file.name || null,
+        twilio_message_sid: twilioResp.data?.sid || null
+      });
     }
 
     res.status(200).end();
