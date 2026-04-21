@@ -102,7 +102,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
     await redis.set(`msgcount:${phone}`, msgCount);
 
     if (msgCount === 1) {
-      await sendWhatsAppText(phone, "Hey Guest, how can we help you? ☺️");
+      await sendWhatsAppText(phone, "Hey Customer, how can we help you? ☺️");
     }
 
     if (msgCount === 2) {
@@ -115,7 +115,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
     if (body) {
       await slack.chat.postMessage({
         channel: channelId,
-        text: `📩 *Sales Rep:* ${body}`
+        text: `📩 *Customer:* ${body}`
       });
     }
 
