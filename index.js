@@ -142,7 +142,16 @@ app.post("/webhook/slack", async (req, res) => {
     }
 
     const event = req.body.event;
-    if (!event || event.bot_id) return res.status(200).end();
+    if (!event) return res.status(200).end();
+
+    // Forward both human and bot/app-originated messages by design.
+    // Use Slack's event_id to prevent duplicate deliveries / echo loops.
+    const eventId = req.body.event_id;
+    if (eventId) {
+      const dedupeKey = `slack:event:${eventId}`;
+      const firstSeen = await redis.set(dedupeKey, "1", "EX", 30, "NX");
+      if (!firstSeen) return res.status(200).end();
+    }
 
     const phone = await redis.get(`channel:${event.channel}`);
     if (!phone) return res.status(200).end();
@@ -151,7 +160,8 @@ app.post("/webhook/slack", async (req, res) => {
       await sendWhatsAppText(phone, event.text);
     }
 
-    if (event.files) {
+    // Handle bot/file payload variants where text may be empty but files exist.
+    if (Array.isArray(event.files) && event.files.length > 0) {
       for (const file of event.files) {
         console.log(`📎 Slack → WhatsApp file: ${file.name}`);
 
