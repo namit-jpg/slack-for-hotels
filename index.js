@@ -81,7 +81,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
     const mediaCount = Number(req.body.NumMedia || 0);
 
     let channelId = await redis.get(`phone:${phone}`);
-    let msgCount = Number((await redis.get(`msgcount:${phone}`)) || 0);
 
     if (!channelId) {
       const channel = await slack.conversations.create({
@@ -96,20 +95,6 @@ app.post("/webhook/whatsapp", async (req, res) => {
 
       await redis.set(`phone:${phone}`, channelId);
       await redis.set(`channel:${channelId}`, phone);
-    }
-
-    msgCount++;
-    await redis.set(`msgcount:${phone}`, msgCount);
-
-    if (msgCount === 1) {
-      await sendWhatsAppText(phone, "Hey Customer, how can we help you? ☺️");
-    }
-
-    if (msgCount === 2) {
-      await sendWhatsAppText(
-        phone,
-        "Please Select the Department for the Complaint by using the Number:\n\n1.) Room Service\n2.) Housekeeping\n3.) Reception"
-      );
     }
 
     if (body) {
