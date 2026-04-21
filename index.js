@@ -147,16 +147,44 @@ app.post("/webhook/slack", async (req, res) => {
     // Forward both human and bot/app-originated messages by design.
     // Use Slack's event_id to prevent duplicate deliveries / echo loops.
     const eventId = req.body.event_id;
+    const channel = event.channel;
+    const subtype = event.subtype;
+    console.log("ℹ️ Slack event", { subtype, channel, event_id: eventId });
+
     if (eventId) {
       const dedupeKey = `slack:event:${eventId}`;
       const firstSeen = await redis.set(dedupeKey, "1", "EX", 30, "NX");
       if (!firstSeen) return res.status(200).end();
     }
 
-    const phone = await redis.get(`channel:${event.channel}`);
+    const phone = await redis.get(`channel:${channel}`);
     if (!phone) return res.status(200).end();
 
-    if (event.text) {
+    const allowBotSubtype = process.env.SLACK_ALLOW_BOT_MESSAGE_SUBTYPE === "true";
+    const suppressedSubtypes = new Set([
+      "channel_join",
+      "group_join",
+      "channel_leave",
+      "message_changed",
+      "message_deleted",
+      ...(allowBotSubtype ? [] : ["bot_message"])
+    ]);
+
+    const hasMeaningfulBody =
+      (typeof event.text === "string" && event.text.trim().length > 0) ||
+      (Array.isArray(event.blocks) && event.blocks.length > 0);
+
+    const shouldSuppressText =
+      (subtype && suppressedSubtypes.has(subtype)) ||
+      (!event.user && !hasMeaningfulBody);
+
+    if (shouldSuppressText) {
+      console.log("⏭️ Suppressed Slack text forwarding", {
+        subtype,
+        channel,
+        event_id: eventId
+      });
+    } else if (event.text) {
       await sendWhatsAppText(phone, event.text);
     }
 
