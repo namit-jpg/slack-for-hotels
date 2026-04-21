@@ -18,6 +18,7 @@ const mediaStore = new Map(); // in-memory media cache
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL; // REQUIRED
+const SELF_BOT_USER_ID = "U0AHJ1VABLJ";
 
 redis.on("connect", () => console.log("🔗 Redis connected"));
 
@@ -143,6 +144,9 @@ app.post("/webhook/slack", async (req, res) => {
 
     const event = req.body.event;
     if (!event) return res.status(200).end();
+
+    // prevent echo-loop by ignoring our own app bot messages
+    if (event.user === SELF_BOT_USER_ID) return res.status(200).end();
 
     // Forward both human and bot/app-originated messages by design.
     // Use Slack's event_id to prevent duplicate deliveries / echo loops.
