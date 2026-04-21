@@ -19,6 +19,25 @@ const mediaStore = new Map(); // in-memory media cache
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL; // REQUIRED
 
+const IGNORED_SLACK_USER_IDS = new Set(
+  (process.env.IGNORED_SLACK_USER_IDS || "U0AHJ1VABLJ")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
+const IGNORED_SLACK_CHANNEL_IDS = new Set(
+  (process.env.IGNORED_SLACK_CHANNEL_IDS || "D0AHG30BTHC")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
+const OWN_SLACK_BOT_IDS = new Set(
+  (process.env.OWN_SLACK_BOT_IDS || process.env.SLACK_BOT_ID || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
+
 redis.on("connect", () => console.log("🔗 Redis connected"));
 
 /* ============================
@@ -151,6 +170,33 @@ app.post("/webhook/slack", async (req, res) => {
       const dedupeKey = `slack:event:${eventId}`;
       const firstSeen = await redis.set(dedupeKey, "1", "EX", 30, "NX");
       if (!firstSeen) return res.status(200).end();
+    }
+
+    if (IGNORED_SLACK_USER_IDS.has(event.user)) {
+      console.log("⏭️ Slack event ignored", {
+        reason: "ignored_user",
+        event_id: eventId,
+        user: event.user
+      });
+      return res.status(200).end();
+    }
+
+    if (IGNORED_SLACK_CHANNEL_IDS.has(event.channel)) {
+      console.log("⏭️ Slack event ignored", {
+        reason: "ignored_channel",
+        event_id: eventId,
+        channel: event.channel
+      });
+      return res.status(200).end();
+    }
+
+    if (event.bot_id && OWN_SLACK_BOT_IDS.has(event.bot_id)) {
+      console.log("⏭️ Slack event ignored", {
+        reason: "ignored_bot",
+        event_id: eventId,
+        bot_id: event.bot_id
+      });
+      return res.status(200).end();
     }
 
     const phone = await redis.get(`channel:${event.channel}`);
