@@ -19,6 +19,12 @@ const mediaStore = new Map(); // in-memory media cache
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL; // REQUIRED
 const SELF_BOT_USER_ID = "U0AHJ1VABLJ";
+const IGNORED_SLACK_WORKFLOW_IDS = new Set(
+  (process.env.IGNORED_SLACK_WORKFLOW_IDS || "Wf0B2F0K61B7")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
 
 redis.on("connect", () => console.log("🔗 Redis connected"));
 
@@ -35,6 +41,22 @@ function twilioAck(res) {
 function sanitizeChannelName(name, phone) {
   const base = name.toLowerCase().replace(/[^a-z0-9]/g, "-");
   return `guest-${base}-${phone.slice(-4)}`;
+}
+
+function hasIgnoredWorkflowId(value) {
+  if (typeof value === "string") {
+    return IGNORED_SLACK_WORKFLOW_IDS.has(value);
+  }
+
+  if (!value || typeof value !== "object") {
+    return false;
+  }
+
+  if (Array.isArray(value)) {
+    return value.some(hasIgnoredWorkflowId);
+  }
+
+  return Object.values(value).some(hasIgnoredWorkflowId);
 }
 
 async function sendWhatsAppText(to, text) {
@@ -144,6 +166,11 @@ app.post("/webhook/slack", async (req, res) => {
 
     const event = req.body.event;
     if (!event) return res.status(200).end();
+
+    if (hasIgnoredWorkflowId(event)) {
+      console.log("Ignoring Slack message from blocked workflow");
+      return res.status(200).end();
+    }
 
     // prevent echo-loop by ignoring our own app bot messages
     if (event.user === SELF_BOT_USER_ID) return res.status(200).end();
