@@ -59,6 +59,100 @@ function hasIgnoredWorkflowId(value) {
   return Object.values(value).some(hasIgnoredWorkflowId);
 }
 
+
+function slackMarkupToWhatsApp(text = "") {
+  return text
+    .replace(/<mailto:([^|>]+)\|([^>]+)>/g, "$2 <$1>")
+    .replace(/<tel:([^|>]+)\|([^>]+)>/g, "$2 ($1)")
+    .replace(/<([^|>]+)\|([^>]+)>/g, "$2 ($1)")
+    .replace(/<([^>]+)>/g, "$1")
+    .replace(/\*(.*?)\*/g, "*$1*")
+    .replace(/_(.*?)_/g, "_$1_")
+    .replace(/~(.*?)~/g, "~$1~")
+    .replace(/```([\s\S]*?)```/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .trim();
+}
+
+function extractRichTextElements(elements = []) {
+  const lines = [];
+
+  for (const element of elements) {
+    if (!element || typeof element !== "object") continue;
+
+    if (element.type === "rich_text_section") {
+      const line = (element.elements || [])
+        .map((piece) => {
+          if (!piece || typeof piece !== "object") return "";
+          if (piece.type === "text") return piece.text || "";
+          if (piece.type === "link") return piece.text || piece.url || "";
+          if (piece.type === "emoji") return piece.unicode || `:${piece.name || "emoji"}:`;
+          if (piece.type === "user") return piece.user_id ? `@${piece.user_id}` : "";
+          return piece.text || "";
+        })
+        .join("");
+
+      if (line.trim()) lines.push(slackMarkupToWhatsApp(line));
+    }
+
+    if (element.type === "rich_text_list") {
+      const style = element.style || "bullet";
+      const items = element.elements || [];
+      items.forEach((item, idx) => {
+        const nested = extractRichTextElements(item.elements || []);
+        if (!nested.length) return;
+        const prefix = style === "ordered" ? `${idx + 1}.` : "•";
+        lines.push(`${prefix} ${nested.join(" ")}`);
+      });
+    }
+
+    if (element.type === "rich_text_quote" || element.type === "rich_text_preformatted") {
+      const nested = extractRichTextElements(element.elements || []);
+      if (nested.length) lines.push(nested.join("\n"));
+    }
+  }
+
+  return lines;
+}
+
+function buildWhatsAppTextFromSlackEvent(event) {
+  const parts = [];
+
+  if (Array.isArray(event.blocks)) {
+    for (const block of event.blocks) {
+      if (!block || typeof block !== "object") continue;
+
+      if (block.type === "rich_text") {
+        const richLines = extractRichTextElements(block.elements || []);
+        if (richLines.length) parts.push(richLines.join("\n"));
+      }
+
+      if (block.type === "section") {
+        const sectionText =
+          block.text?.text ||
+          (Array.isArray(block.fields)
+            ? block.fields.map((field) => field.text || "").join("\n")
+            : "");
+
+        if (sectionText.trim()) parts.push(slackMarkupToWhatsApp(sectionText));
+      }
+
+      if (block.type === "header" && block.text?.text) {
+        parts.push(slackMarkupToWhatsApp(block.text.text));
+      }
+    }
+  }
+
+  if (parts.length) {
+    return parts.filter(Boolean).join("\n").trim();
+  }
+
+  return slackMarkupToWhatsApp(event.text || "");
+}
+
 async function sendWhatsAppText(to, text) {
   await axios.post(
     `https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`,
@@ -187,8 +281,9 @@ app.post("/webhook/slack", async (req, res) => {
     const phone = await redis.get(`channel:${event.channel}`);
     if (!phone) return res.status(200).end();
 
-    if (event.text) {
-      await sendWhatsAppText(phone, event.text);
+    const renderedText = buildWhatsAppTextFromSlackEvent(event);
+    if (renderedText) {
+      await sendWhatsAppText(phone, renderedText);
     }
 
     // Handle bot/file payload variants where text may be empty but files exist.
