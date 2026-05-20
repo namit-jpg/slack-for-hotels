@@ -120,17 +120,14 @@ function extractRichTextElements(elements = []) {
 
 function buildWhatsAppTextFromSlackEvent(event) {
   const parts = [];
-  const slackListUrlRegex = /^https:\/\/[^\s]+\/lists\/[^\s]+$/i;
 
-  function collectFromBlocks(blocks = []) {
-    const blockParts = [];
-
-    for (const block of blocks) {
+  if (Array.isArray(event.blocks)) {
+    for (const block of event.blocks) {
       if (!block || typeof block !== "object") continue;
 
       if (block.type === "rich_text") {
         const richLines = extractRichTextElements(block.elements || []);
-        if (richLines.length) blockParts.push(richLines.join("\n"));
+        if (richLines.length) parts.push(richLines.join("\n"));
       }
 
       if (block.type === "section") {
@@ -140,106 +137,20 @@ function buildWhatsAppTextFromSlackEvent(event) {
             ? block.fields.map((field) => field.text || "").join("\n")
             : "");
 
-        if (sectionText.trim()) blockParts.push(slackMarkupToWhatsApp(sectionText));
+        if (sectionText.trim()) parts.push(slackMarkupToWhatsApp(sectionText));
       }
 
       if (block.type === "header" && block.text?.text) {
-        blockParts.push(slackMarkupToWhatsApp(block.text.text));
-      }
-
-      if (block.type === "context" && Array.isArray(block.elements)) {
-        const contextText = block.elements
-          .map((element) => element?.text || "")
-          .filter(Boolean)
-          .join(" · ");
-        if (contextText.trim()) blockParts.push(slackMarkupToWhatsApp(contextText));
-      }
-    }
-
-    return blockParts;
-  }
-
-  if (Array.isArray(event.blocks)) {
-    parts.push(...collectFromBlocks(event.blocks));
-  }
-
-  if (Array.isArray(event.attachments)) {
-    for (const attachment of event.attachments) {
-      if (!attachment || typeof attachment !== "object") continue;
-
-      const attachmentParts = [
-        attachment.pretext,
-        attachment.title,
-        attachment.text
-      ]
-        .filter((value) => typeof value === "string" && value.trim())
-        .map((value) => slackMarkupToWhatsApp(value));
-
-      if (attachmentParts.length) {
-        parts.push(attachmentParts.join("\n"));
-      }
-
-      if (Array.isArray(attachment.fields) && attachment.fields.length > 0) {
-        const fieldLines = attachment.fields
-          .map((field) => {
-            if (!field) return "";
-            const title = field.title ? `${slackMarkupToWhatsApp(field.title)}: ` : "";
-            const value = field.value ? slackMarkupToWhatsApp(field.value) : "";
-            return `${title}${value}`.trim();
-          })
-          .filter(Boolean);
-        if (fieldLines.length) parts.push(fieldLines.join("\n"));
-      }
-
-      if (Array.isArray(attachment.blocks)) {
-        parts.push(...collectFromBlocks(attachment.blocks));
+        parts.push(slackMarkupToWhatsApp(block.text.text));
       }
     }
   }
 
-  const cleanedParts = parts
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .filter((part, index, arr) => arr.indexOf(part) === index);
-
-  const shouldDropSlackListUrl =
-    cleanedParts.length > 1 && cleanedParts.some((part) => slackListUrlRegex.test(part));
-
-  const finalParts = shouldDropSlackListUrl
-    ? cleanedParts.filter((part) => !slackListUrlRegex.test(part))
-    : cleanedParts;
-
-  if (finalParts.length) {
-    return finalParts.join("\n").trim();
+  if (parts.length) {
+    return parts.filter(Boolean).join("\n").trim();
   }
 
-  const fallbackText = slackMarkupToWhatsApp(event.text || "");
-  if (shouldDropSlackListUrl && slackListUrlRegex.test(fallbackText)) {
-    return "";
-  }
-
-  if (fallbackText) {
-    return fallbackText;
-  }
-
-  const attachmentFallbacks =
-    Array.isArray(event.attachments) &&
-    event.attachments
-      .map((attachment) => slackMarkupToWhatsApp(attachment?.fallback || ""))
-      .filter(Boolean);
-
-  if (attachmentFallbacks && attachmentFallbacks.length) {
-    const filteredFallbacks =
-      attachmentFallbacks.length > 1
-        ? attachmentFallbacks.filter((line) => !slackListUrlRegex.test(line))
-        : attachmentFallbacks;
-
-    if (filteredFallbacks.length) {
-      return filteredFallbacks.join("\n").trim();
-    }
-  }
-
-  return "";
+  return slackMarkupToWhatsApp(event.text || "");
 }
 
 async function sendWhatsAppText(to, text) {
