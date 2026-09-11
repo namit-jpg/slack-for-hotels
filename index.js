@@ -59,6 +59,38 @@ function hasIgnoredWorkflowId(value) {
   return Object.values(value).some(hasIgnoredWorkflowId);
 }
 
+const IGNORED_MESSAGE_SUBTYPES = new Set([
+  "bot_message",
+  "channel_join",
+  "group_join"
+]);
+
+function isBotSlackEvent(event) {
+  return Boolean(
+    event.bot_id ||
+    event.bot_profile ||
+    event.subtype === "bot_message" ||
+    event.user === SELF_BOT_USER_ID
+  );
+}
+
+function isChannelJoinSlackEvent(event) {
+  return (
+    event.type === "member_joined_channel" ||
+    event.subtype === "channel_join" ||
+    event.subtype === "group_join"
+  );
+}
+
+function shouldIgnoreSlackToWhatsApp(event) {
+  if (!event) return true;
+  if (hasIgnoredWorkflowId(event)) return true;
+  if (isBotSlackEvent(event)) return true;
+  if (isChannelJoinSlackEvent(event)) return true;
+  if (event.subtype && IGNORED_MESSAGE_SUBTYPES.has(event.subtype)) return true;
+  return false;
+}
+
 
 function slackMarkupToWhatsApp(text = "") {
   return text
@@ -261,15 +293,17 @@ app.post("/webhook/slack", async (req, res) => {
     const event = req.body.event;
     if (!event) return res.status(200).end();
 
-    if (hasIgnoredWorkflowId(event)) {
-      console.log("Ignoring Slack message from blocked workflow");
+    // Do not send bot posts or channel-join system messages to WhatsApp.
+    if (shouldIgnoreSlackToWhatsApp(event)) {
+      console.log(
+        "Ignoring Slack event",
+        event.type,
+        event.subtype || "",
+        event.user || event.bot_id || ""
+      );
       return res.status(200).end();
     }
 
-    // prevent echo-loop by ignoring our own app bot messages
-    if (event.user === SELF_BOT_USER_ID) return res.status(200).end();
-
-    // Forward both human and bot/app-originated messages by design.
     // Use Slack's event_id to prevent duplicate deliveries / echo loops.
     const eventId = req.body.event_id;
     if (eventId) {
