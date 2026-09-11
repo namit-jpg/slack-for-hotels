@@ -19,6 +19,12 @@ const mediaStore = new Map(); // in-memory media cache
 const PORT = process.env.PORT || 3000;
 const BASE_URL = process.env.BASE_URL; // REQUIRED
 const SELF_BOT_USER_ID = "U0AHJ1VABLJ";
+const IGNORED_SLACK_BOT_USER_IDS = new Set(
+  (process.env.IGNORED_SLACK_BOT_USER_IDS || "U0AHJ1VABLJ,U0C0U1GBDNJ")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+);
 const IGNORED_SLACK_WORKFLOW_IDS = new Set(
   (process.env.IGNORED_SLACK_WORKFLOW_IDS || "Wf0B2F0K61B7")
     .split(",")
@@ -59,26 +65,34 @@ function hasIgnoredWorkflowId(value) {
   return Object.values(value).some(hasIgnoredWorkflowId);
 }
 
-const IGNORED_MESSAGE_SUBTYPES = new Set([
-  "bot_message",
-  "channel_join",
-  "group_join"
-]);
-
-function isBotSlackEvent(event) {
-  return Boolean(
-    event.bot_id ||
-    event.bot_profile ||
-    event.subtype === "bot_message" ||
-    event.user === SELF_BOT_USER_ID
-  );
-}
+const HUMAN_MESSAGE_SUBTYPES = new Set(["file_share", "thread_broadcast"]);
 
 function isChannelJoinSlackEvent(event) {
+  const text = `${event.text || ""}`.toLowerCase();
   return (
     event.type === "member_joined_channel" ||
     event.subtype === "channel_join" ||
-    event.subtype === "group_join"
+    event.subtype === "group_join" ||
+    text.includes("has joined the channel") ||
+    text.includes("has joined the group")
+  );
+}
+
+function isBotSlackEvent(event) {
+  if (!event) return false;
+  if (event.bot_id || event.bot_profile || event.app_id) return true;
+  if (event.subtype === "bot_message") return true;
+  if (event.user && IGNORED_SLACK_BOT_USER_IDS.has(event.user)) return true;
+  if (event.user === SELF_BOT_USER_ID) return true;
+  return false;
+}
+
+function looksLikeAutomationReply(event) {
+  const text = `${event.text || ""}`;
+  return (
+    text.includes("Created Service Cloud Case") ||
+    text.includes("Housekeeping resolution") ||
+    text.includes(":ticket:")
   );
 }
 
@@ -87,8 +101,30 @@ function shouldIgnoreSlackToWhatsApp(event) {
   if (hasIgnoredWorkflowId(event)) return true;
   if (isBotSlackEvent(event)) return true;
   if (isChannelJoinSlackEvent(event)) return true;
-  if (event.subtype && IGNORED_MESSAGE_SUBTYPES.has(event.subtype)) return true;
+  if (looksLikeAutomationReply(event)) return true;
+  if (event.subtype && !HUMAN_MESSAGE_SUBTYPES.has(event.subtype)) return true;
   return false;
+}
+
+async function isSlackBotUser(userId) {
+  if (!userId) return false;
+  if (IGNORED_SLACK_BOT_USER_IDS.has(userId)) return true;
+
+  const cacheKey = `slack:botuser:${userId}`;
+  const cached = await redis.get(cacheKey);
+  if (cached === "1") return true;
+  if (cached === "0") return false;
+
+  try {
+    const info = await slack.users.info({ user: userId });
+    const isBot = Boolean(info.user?.is_bot || info.user?.is_app_user);
+    await redis.set(cacheKey, isBot ? "1" : "0", "EX", 86400);
+    if (isBot) IGNORED_SLACK_BOT_USER_IDS.add(userId);
+    return isBot;
+  } catch (err) {
+    console.error("users.info failed", userId, err.data || err.message);
+    return false;
+  }
 }
 
 
@@ -249,7 +285,7 @@ app.post("/webhook/whatsapp", async (req, res) => {
     if (body) {
       await slack.chat.postMessage({
         channel: channelId,
-        text: `📩 *Vendor:* ${body}`
+        text: `📩 *Guest:* ${body}`
       });
     }
 
@@ -293,8 +329,8 @@ app.post("/webhook/slack", async (req, res) => {
     const event = req.body.event;
     if (!event) return res.status(200).end();
 
-    // Do not send bot posts or channel-join system messages to WhatsApp.
-    if (shouldIgnoreSlackToWhatsApp(event)) {
+    // Do not send bot posts, automation replies, or join messages to WhatsApp.
+    if (shouldIgnoreSlackToWhatsApp(event) || await isSlackBotUser(event.user)) {
       console.log(
         "Ignoring Slack event",
         event.type,
